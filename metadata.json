@@ -1,0 +1,6 @@
+{
+  "name": "Omega International Consultants",
+  "description": "Premium corporate advisory, tax consultancy, and audit services portal with secure user login, email verification, and client database management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

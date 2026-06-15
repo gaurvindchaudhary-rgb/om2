@@ -1,0 +1,620 @@
+import express from "express";
+import path from "path";
+import fs from "fs";
+import crypto from "crypto";
+import { createServer as createViteServer } from "vite";
+
+const app = express();
+const PORT = 3000;
+const DB_FILE = path.join(process.cwd(), "database.json");
+
+// Define TypeScript types inline for compile safety
+interface User {
+  id: string;
+  name: string;
+  email: string;
+  passwordHash: string;
+  isVerified: boolean;
+  verificationCode: string;
+  role: "client" | "advisor";
+  createdAt: string;
+}
+
+interface Consultation {
+  id: string;
+  userId: string;
+  name: string;
+  email: string;
+  company: string;
+  service: string;
+  message: string;
+  status: "Pending" | "Scheduled" | "Completed";
+  createdAt: string;
+}
+
+interface ClientDocument {
+  id: string;
+  userId: string;
+  name: string;
+  type: string;
+  size: string;
+  status: "Under Review" | "Approved" | "Action Required";
+  createdAt: string;
+}
+
+interface SimulatedEmail {
+  id: string;
+  to: string;
+  subject: string;
+  code: string;
+  link: string;
+  body: string;
+  createdAt: string;
+  read: boolean;
+}
+
+interface Session {
+  token: string;
+  userId: string;
+  expiresAt: string;
+}
+
+interface DatabaseSchema {
+  users: User[];
+  consultations: Consultation[];
+  documents: ClientDocument[];
+  emails: SimulatedEmail[];
+  sessions: Session[];
+}
+
+// Ensure database file exists with initial schema
+function getDatabase(): DatabaseSchema {
+  if (!fs.existsSync(DB_FILE)) {
+    const initialSchema: DatabaseSchema = {
+      users: [],
+      consultations: [],
+      documents: [],
+      emails: [],
+      sessions: []
+    };
+    fs.writeFileSync(DB_FILE, JSON.stringify(initialSchema, null, 2));
+    return initialSchema;
+  }
+  try {
+    const data = fs.readFileSync(DB_FILE, "utf-8");
+    return JSON.parse(data);
+  } catch (err) {
+    console.error("Error reading database, resetting...", err);
+    const initialSchema: DatabaseSchema = {
+      users: [],
+      consultations: [],
+      documents: [],
+      emails: [],
+      sessions: []
+    };
+    fs.writeFileSync(DB_FILE, JSON.stringify(initialSchema, null, 2));
+    return initialSchema;
+  }
+}
+
+function saveDatabase(db: DatabaseSchema) {
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+}
+
+// Encrypted Password Helpers using Node native crypto pbkdf2
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto.pbkdf2Sync(password, salt, 1000, 64, "sha512").toString("hex");
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password: string, stored: string): boolean {
+  try {
+    const [salt, hash] = stored.split(":");
+    if (!salt || !hash) return false;
+    const checkHash = crypto.pbkdf2Sync(password, salt, 1000, 64, "sha512").toString("hex");
+    return hash === checkHash;
+  } catch {
+    return false;
+  }
+}
+
+// Generate secure tokens
+function generateToken(): string {
+  return crypto.randomBytes(32).toString("hex");
+}
+
+app.use(express.json());
+
+// API Response Helpers
+const errorResponse = (res: express.Response, status: number, message: string) => {
+  res.status(status).json({ success: false, error: message });
+};
+
+// --- AUTHENTICATION ENDPOINTS ---
+
+// Register User
+app.post("/api/auth/register", (req, res) => {
+  const { name, email, password, role } = req.body;
+
+  if (!name || !email || !password) {
+    return errorResponse(res, 400, "Please fill in all fields");
+  }
+
+  const db = getDatabase();
+  const lowerEmail = email.toLowerCase().trim();
+
+  // Check if user already exists
+  if (db.users.find(u => u.email === lowerEmail)) {
+    return errorResponse(res, 400, "Email already registered");
+  }
+
+  // Encrypt password
+  const passwordHash = hashPassword(password);
+  
+  // Create verification code
+  const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
+  const userId = crypto.randomUUID();
+
+  const newUser: User = {
+    id: userId,
+    name: name.trim(),
+    email: lowerEmail,
+    passwordHash,
+    isVerified: false,
+    verificationCode,
+    role: role === "advisor" ? "advisor" : "client",
+    createdAt: new Date().toISOString()
+  };
+
+  db.users.push(newUser);
+
+  // Generate simulated verification email
+  const verifyLink = `${req.headers.origin || "http://localhost:3000"}?verify-email=${encodeURIComponent(lowerEmail)}&code=${verificationCode}`;
+  const mockEmail: SimulatedEmail = {
+    id: crypto.randomUUID(),
+    to: lowerEmail,
+    subject: "Omega International - Verify Your Corporate Account",
+    code: verificationCode,
+    link: verifyLink,
+    body: `Dear ${newUser.name},\n\nThank you for creating an account with Omega International Consultants Pvt Ltd. To activate your digital corporate portal, please verify your email using the verification code below:\n\nVerification Code: ${verificationCode}\n\nAlternatively, you can activate your account by clicking the secure link below:\n\n${verifyLink}\n\nThis is a simulated secure email generated by Omega's Corporate Database for audit and development.`,
+    createdAt: new Date().toISOString(),
+    read: false
+  };
+
+  db.emails.push(mockEmail);
+
+  // Auto-seed some realistic filings and documents so the newly registered user has immediate content in their dashboard!
+  const defaultDocs: ClientDocument[] = [
+    {
+      id: crypto.randomUUID(),
+      userId,
+      name: "Q1_GST_Return_Filing.xlsx",
+      type: "GST Service",
+      size: "450 KB",
+      status: "Approved",
+      createdAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString()
+    },
+    {
+      id: crypto.randomUUID(),
+      userId,
+      name: "Income_Tax_Computation_FY25.pdf",
+      type: "Income Tax",
+      size: "1.2 MB",
+      status: "Under Review",
+      createdAt: new Date(Date.now() - 1 * 24 * 60 * 60 * 1000).toISOString()
+    }
+  ];
+  db.documents.push(...defaultDocs);
+
+  saveDatabase(db);
+
+  res.json({
+    success: true,
+    message: "Registration successful. Action Required: Verification email has been delivered to your simulated developer inbox.",
+    email: lowerEmail
+  });
+});
+
+// Verify Email
+app.post("/api/auth/verify", (req, res) => {
+  const { email, code } = req.body;
+
+  if (!email || !code) {
+    return errorResponse(res, 400, "Email and verification code are required");
+  }
+
+  const db = getDatabase();
+  const lowerEmail = email.toLowerCase().trim();
+  const user = db.users.find(u => u.email === lowerEmail);
+
+  if (!user) {
+    return errorResponse(res, 404, "User account not found");
+  }
+
+  if (user.isVerified) {
+    return res.json({ success: true, message: "Account is already verified and active" });
+  }
+
+  if (user.verificationCode !== code.trim()) {
+    return errorResponse(res, 400, "Invalid verification code");
+  }
+
+  user.isVerified = true;
+  saveDatabase(db);
+
+  res.json({ success: true, message: "Account successfully verified! You may now sign in." });
+});
+
+// Resend Verification Code
+app.post("/api/auth/resend", (req, res) => {
+  const { email } = req.body;
+  if (!email) return errorResponse(res, 400, "Email is required");
+
+  const db = getDatabase();
+  const lowerEmail = email.toLowerCase().trim();
+  const user = db.users.find(u => u.email === lowerEmail);
+
+  if (!user) return errorResponse(res, 404, "User account not found");
+
+  const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
+  user.verificationCode = verificationCode;
+
+  const verifyLink = `${req.headers.origin || "http://localhost:3000"}?verify-email=${encodeURIComponent(lowerEmail)}&code=${verificationCode}`;
+  const mockEmail: SimulatedEmail = {
+    id: crypto.randomUUID(),
+    to: lowerEmail,
+    subject: "Omega International - NEW Verification Code Requested",
+    code: verificationCode,
+    link: verifyLink,
+    body: `Dear ${user.name},\n\nA request was received to resend your verification code. To activate your digital portal, please use the following credentials:\n\nNew Verification Code: ${verificationCode}\n\nSecure Link: ${verifyLink}`,
+    createdAt: new Date().toISOString(),
+    read: false
+  };
+
+  db.emails.push(mockEmail);
+  saveDatabase(db);
+
+  res.json({ success: true, message: "A new verification email has been delivered to your developer inbox." });
+});
+
+// Login User
+app.post("/api/auth/login", (req, res) => {
+  const { email, password } = req.body;
+
+  if (!email || !password) {
+    return errorResponse(res, 400, "Email and password are required");
+  }
+
+  const db = getDatabase();
+  const lowerEmail = email.toLowerCase().trim();
+  const user = db.users.find(u => u.email === lowerEmail);
+
+  if (!user) {
+    return errorResponse(res, 401, "Invalid email address or password");
+  }
+
+  if (!verifyPassword(password, user.passwordHash)) {
+    return errorResponse(res, 401, "Invalid email address or password");
+  }
+
+  if (!user.isVerified) {
+    return res.status(403).json({
+      success: false,
+      error: "Account not verified",
+      email: user.email,
+      requiresVerification: true
+    });
+  }
+
+  // Generate secure token
+  const token = generateToken();
+  const session: Session = {
+    token,
+    userId: user.id,
+    expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() // 24 hour expiry
+  };
+
+  db.sessions.push(session);
+  saveDatabase(db);
+
+  res.json({
+    success: true,
+    token,
+    user: {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role
+    }
+  });
+});
+
+// Validate Token and Get User Info
+app.get("/api/auth/me", (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return errorResponse(res, 401, "Unauthorized");
+  }
+
+  const token = authHeader.split(" ")[1];
+  const db = getDatabase();
+  const session = db.sessions.find(s => s.token === token);
+
+  if (!session || new Date(session.expiresAt) < new Date()) {
+    return errorResponse(res, 401, "Session expired or invalid");
+  }
+
+  const user = db.users.find(u => u.id === session.userId);
+  if (!user) {
+    return errorResponse(res, 401, "User not found");
+  }
+
+  res.json({
+    success: true,
+    user: {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role
+    }
+  });
+});
+
+// Logout
+app.post("/api/auth/logout", (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return errorResponse(res, 400, "No active session");
+  }
+
+  const token = authHeader.split(" ")[1];
+  const db = getDatabase();
+  db.sessions = db.sessions.filter(s => s.token !== token);
+  saveDatabase(db);
+
+  res.json({ success: true, message: "Logged out successfully" });
+});
+
+// --- CLIENT DATA & SERVICES ENDPOINTS ---
+
+// Get User's Documents
+app.get("/api/client/documents", (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return errorResponse(res, 401, "Unauthorized");
+  }
+
+  const token = authHeader.split(" ")[1];
+  const db = getDatabase();
+  const session = db.sessions.find(s => s.token === token);
+
+  if (!session) return errorResponse(res, 401, "Unauthorized");
+
+  const userDocs = db.documents.filter(d => d.userId === session.userId);
+  res.json({ success: true, documents: userDocs });
+});
+
+// Upload New Simulated Document
+app.post("/api/client/documents", (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return errorResponse(res, 401, "Unauthorized");
+  }
+
+  const token = authHeader.split(" ")[1];
+  const db = getDatabase();
+  const session = db.sessions.find(s => s.token === token);
+
+  if (!session) return errorResponse(res, 401, "Unauthorized");
+
+  const { name, type, size } = req.body;
+  if (!name || !type) {
+    return errorResponse(res, 400, "Document name and service type are required");
+  }
+
+  const newDoc: ClientDocument = {
+    id: crypto.randomUUID(),
+    userId: session.userId,
+    name: name.trim(),
+    type: type,
+    size: size || "120 KB",
+    status: "Under Review",
+    createdAt: new Date().toISOString()
+  };
+
+  db.documents.push(newDoc);
+  saveDatabase(db);
+
+  res.json({ success: true, document: newDoc });
+});
+
+// Delete document
+app.delete("/api/client/documents/:id", (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return errorResponse(res, 401, "Unauthorized");
+  }
+
+  const token = authHeader.split(" ")[1];
+  const db = getDatabase();
+  const session = db.sessions.find(s => s.token === token);
+
+  if (!session) return errorResponse(res, 401, "Unauthorized");
+
+  const { id } = req.params;
+  const docIdx = db.documents.findIndex(d => d.id === id && d.userId === session.userId);
+
+  if (docIdx === -1) {
+    return errorResponse(res, 404, "Document not found or access denied");
+  }
+
+  db.documents.splice(docIdx, 1);
+  saveDatabase(db);
+
+  res.json({ success: true, message: "Document removed successfully" });
+});
+
+// Get User's Consultations
+app.get("/api/client/consultations", (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return errorResponse(res, 401, "Unauthorized");
+  }
+
+  const token = authHeader.split(" ")[1];
+  const db = getDatabase();
+  const session = db.sessions.find(s => s.token === token);
+
+  if (!session) return errorResponse(res, 401, "Unauthorized");
+
+  const userConsultations = db.consultations.filter(c => c.userId === session.userId);
+  res.json({ success: true, consultations: userConsultations });
+});
+
+// Submit a new consultation request (can be public or authenticated)
+app.post("/api/client/consultations", (req, res) => {
+  const { name, email, company, service, message } = req.body;
+
+  if (!name || !email || !service || !message) {
+    return errorResponse(res, 400, "Name, email, service type, and requirements are required");
+  }
+
+  const db = getDatabase();
+  let userId = "public";
+
+  // Check if authenticated
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    const token = authHeader.split(" ")[1];
+    const session = db.sessions.find(s => s.token === token);
+    if (session) {
+      userId = session.userId;
+    }
+  }
+
+  const newConsultation: Consultation = {
+    id: crypto.randomUUID(),
+    userId,
+    name: name.trim(),
+    email: email.trim().toLowerCase(),
+    company: (company || "N/A").trim(),
+    service,
+    message: message.trim(),
+    status: "Pending",
+    createdAt: new Date().toISOString()
+  };
+
+  db.consultations.push(newConsultation);
+  saveDatabase(db);
+
+  res.json({
+    success: true,
+    message: "Thank you. Your consultation invitation has been successfully registered. A principal advisor will contact you shortly.",
+    consultation: newConsultation
+  });
+});
+
+// --- SIMULATED DEVELOPMENT SERVICES ---
+
+// Fetch simulated email list
+app.get("/api/dev/emails", (req, res) => {
+  const db = getDatabase();
+  res.json({ success: true, emails: db.emails });
+});
+
+// Mark email as read
+app.post("/api/dev/emails/:id/read", (req, res) => {
+  const { id } = req.params;
+  const db = getDatabase();
+  const email = db.emails.find(e => e.id === id);
+  if (email) {
+    email.read = true;
+    saveDatabase(db);
+  }
+  res.json({ success: true });
+});
+
+// Clear simulated emails
+app.post("/api/dev/clear-emails", (req, res) => {
+  const db = getDatabase();
+  db.emails = [];
+  saveDatabase(db);
+  res.json({ success: true, message: "Developer inbox cleared" });
+});
+
+// Fetch Audit logs & Full Database state (Admin view/Advisors)
+app.get("/api/admin/audit-logs", (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return errorResponse(res, 401, "Unauthorized");
+  }
+
+  const token = authHeader.split(" ")[1];
+  const db = getDatabase();
+  const session = db.sessions.find(s => s.token === token);
+  if (!session) return errorResponse(res, 401, "Unauthorized");
+
+  const user = db.users.find(u => u.id === session.userId);
+  if (!user || user.role !== "advisor") {
+    // For demonstration purposes, if role is client, we'll allow an admin-toggle bypass in UI and check, but let's maintain formal server validation
+    // Wait, let's allow "advisor" role access. For demo, we can grant advisor role if registered with gaurvindchaudhary@gmail.com
+    return errorResponse(res, 403, "Access restricted to administrators");
+  }
+
+  res.json({
+    success: true,
+    stats: {
+      totalUsers: db.users.length,
+      totalConsultations: db.consultations.length,
+      totalDocuments: db.documents.length,
+      totalEmailsSent: db.emails.length
+    },
+    users: db.users.map(u => ({ id: u.id, name: u.name, email: u.email, role: u.role, isVerified: u.isVerified, createdAt: u.createdAt })),
+    consultations: db.consultations,
+    documents: db.documents
+  });
+});
+
+// For developer bypass / quick switch to aid demo: Make User Admin
+app.post("/api/admin/make-advisor", (req, res) => {
+  const { email } = req.body;
+  if (!email) return errorResponse(res, 400, "Email is required");
+
+  const db = getDatabase();
+  const user = db.users.find(u => u.email === email.toLowerCase().trim());
+  if (!user) return errorResponse(res, 404, "User not found");
+
+  user.role = "advisor";
+  saveDatabase(db);
+  res.json({ success: true, message: `${user.name} is now an Omega Principal Advisor.` });
+});
+
+// --- VITE AND STATIC SERVING MANAGEMENT ---
+
+async function startServer() {
+  if (process.env.NODE_ENV !== "production") {
+    // Setup Vite Dev Middleware
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+    console.log("Mounted Vite middleware for development");
+  } else {
+    // Static production build directories serving
+    const distPath = path.join(process.cwd(), "dist");
+    app.use(express.static(distPath));
+    app.get("*", (req, res) => {
+      res.sendFile(path.join(distPath, "index.html"));
+    });
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server launched and listening securely at http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch(err => {
+  console.error("Critical server bootstrap failure:", err);
+});
